@@ -1,0 +1,124 @@
+name: Build preconfigured RustDesk Mac installer pilots
+on:
+  push:
+    branches: [official-client-deployment]
+    paths: ['.github/workflows/official-macos-installers.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: official-macos-installers
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            upstream_arch: x86_64
+            sys_arch: x86_64
+            label: Intel
+          - runner: macos-15
+            upstream_arch: aarch64
+            sys_arch: arm64
+            label: Apple-Silicon
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      VERSION: '1.5.5'
+      UPSTREAM_ARCH: ${{ matrix.upstream_arch }}
+      SYS_ARCH: ${{ matrix.sys_arch }}
+      LABEL: ${{ matrix.label }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch and verify official RustDesk disk image
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = "$SYS_ARCH"
+          name="rustdesk-${VERSION}-${UPSTREAM_ARCH}.dmg"
+          gh api "repos/rustdesk/rustdesk/releases/tags/$VERSION" > release.json
+          jq -e --arg v "$VERSION" '.tag_name == $v and .draft == false and .prerelease == false' release.json >/dev/null
+          expected="https://github.com/rustdesk/rustdesk/releases/download/$VERSION/$name"
+          digest=$(jq -er --arg name "$name" --arg url "$expected" '.assets[] | select(.name == $name and .browser_download_url == $url and .state == "uploaded") | .digest' release.json)
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 2 "$expected" -o upstream.dmg
+          printf '%s  upstream.dmg\n' "${digest#sha256:}" | shasum -a 256 -c -
+          hdiutil verify upstream.dmg
+          mkdir -p payload/Applications scripts output
+          mount=$(mktemp -d)
+          trap 'hdiutil detach "$mount" >/dev/null 2>&1 || true; rmdir "$mount" || true' EXIT
+          hdiutil attach upstream.dmg -readonly -nobrowse -mountpoint "$mount"
+          test -d "$mount/RustDesk.app"
+          codesign --verify --deep --strict "$mount/RustDesk.app"
+          ditto "$mount/RustDesk.app" payload/Applications/RustDesk.app
+          codesign --verify --deep --strict payload/Applications/RustDesk.app
+          lipo -verify_arch "$SYS_ARCH" payload/Applications/RustDesk.app/Contents/MacOS/RustDesk
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' payload/Applications/RustDesk.app/Contents/Info.plist)" = "$VERSION"
+          hdiutil detach "$mount"
+      - name: Create unsigned pilot installer (app binary unmodified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > scripts/preinstall <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          if [[ "${3:-}" != / ]]; then
+            echo "Select the currently booted macOS volume." >&2; exit 1
+          fi
+          if [[ -e /Applications/RustDesk.app || -L /Applications/RustDesk.app ]]; then
+            echo "This pilot is intended for new installations only; existing RustDesk was not changed." >&2; exit 1
+          fi
+          if /usr/bin/pgrep -x RustDesk >/dev/null 2>&1; then
+            echo "Quit RustDesk before installation." >&2; exit 1
+          fi
+          expected_arch=__ARCH__
+          actual_arch=x86_64
+          if [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" == 1 ]]; then actual_arch=arm64; fi
+          [[ "$actual_arch" == "$expected_arch" ]] || { echo "Wrong Mac architecture." >&2; exit 1; }
+          SH
+          sed -i '' "s/__ARCH__/$SYS_ARCH/" scripts/preinstall
+          cat > scripts/postinstall <<'SH'
+          #!/bin/bash
+          set -euo pipefail
+          app=/Applications/RustDesk.app
+          rd="$app/Contents/MacOS/RustDesk"
+          host='shearertech.duckdns.org'
+          key='aCGU1H16gIx8BTQRhku0XK6C6JjlHYoNUXmvDP8BP3Y='
+          /usr/bin/codesign --verify --deep --strict "$app"
+          "$rd" --config "host=$host,key=$key,"
+          server=$("$rd" --option custom-rendezvous-server)
+          public_key=$("$rd" --option key)
+          if [[ "$server" != "$host" || "$public_key" != "$key" ]]; then
+            echo "RustDesk server configuration did not verify. Do not use this pilot installer." >&2
+            exit 1
+          fi
+          echo "RustDesk private server settings verified by the official CLI."
+          SH
+          chmod 755 scripts/preinstall scripts/postinstall
+          pkgbuild --root payload --scripts scripts --install-location / --identifier "com.shearertech.rustdesk.pilot" --version "$VERSION" "output/RustDesk-$LABEL.pkg"
+          pkgutil --expand "output/RustDesk-$LABEL.pkg" inspected
+          test -f inspected/PackageInfo
+          test -f inspected/Scripts/preinstall || test -f inspected/Scripts
+          (cd output && shasum -a 256 "RustDesk-$LABEL.pkg" > "RustDesk-$LABEL.pkg.sha256")
+      - name: Smoke test installation and config readback
+        shell: bash
+        run: |
+          set -euo pipefail
+          test ! -e /Applications/RustDesk.app
+          sudo installer -pkg "output/RustDesk-$LABEL.pkg" -target /
+          rd=/Applications/RustDesk.app/Contents/MacOS/RustDesk
+          codesign --verify --deep --strict /Applications/RustDesk.app
+          lipo -verify_arch "$SYS_ARCH" "$rd"
+          [[ "$(sudo "$rd" --option custom-rendezvous-server)" == shearertech.duckdns.org ]]
+          [[ "$(sudo "$rd" --option key)" == 'aCGU1H16gIx8BTQRhku0XK6C6JjlHYoNUXmvDP8BP3Y=' ]]
+          echo "Native installation and CLI configuration readback passed; GUI and Gatekeeper still require a real client test."
+      - uses: actions/upload-artifact@v4
+        with:
+          name: RustDesk-${{ matrix.label }}-pilot
+          path: output/
+          retention-days: 14
+          if-no-files-found: error
