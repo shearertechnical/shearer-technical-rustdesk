@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Shearer Technical official RustDesk download manager.
 Run as root: install (private staging), status, publish-guided, update, rollback, fix-instructions.
-publish-guided is opt-in: Macs require a configuration import after installation.
+publish-guided is opt-in: Macs require one-time manual server configuration after installation.
 No RustDesk server, Nginx, or router configuration is changed.
 """
-import base64
 import fcntl
 import hashlib
 import html
@@ -39,8 +38,7 @@ PLATFORMS = {
 }
 MARK = "<!-- rustdesk-client-update:start -->"
 END = "<!-- rustdesk-client-update:end -->"
-MAC_SETUP_OLD = "Install the downloaded RustDesk app in Applications and open it. In RustDesk, go to Settings, then Network, unlock the settings, and choose Import Server Config. Copy the configuration below first, then apply it. Approve only the macOS permissions needed for your support session."
-MAC_SETUP = "Install the downloaded RustDesk app in Applications and open it. Click Copy server configuration below. In RustDesk, open Settings, then Network. Click Unlock Network Settings if shown, then click ID/Relay Server. In the upper-right corner of the dialog, click the clipboard (paste) icon (Import server config). Click OK, then return to the RustDesk home screen. Approve only the macOS permissions needed for your support session."
+MAC_SETUP = "Install the downloaded RustDesk app in Applications and open it. Open Settings, then Network. Unlock Network Settings if prompted, then click ID/Relay Server. Enter the ID Server and Key shown below in the matching fields. Leave Relay Server and API Server blank. Click OK and return to the main RustDesk screen. Approve only the macOS permissions needed for your support session."
 
 def run(*args, **kw):
     return subprocess.run(args, check=True, **kw)
@@ -125,10 +123,6 @@ def get_release():
                             "sha256": digest[7:], "size": a["size"]}
     return {"version": tag, "assets": assets}
 
-def config_string():
-    value = {"key": KEY, "host": HOST, "api": "", "relay": ""}
-    return base64.urlsafe_b64encode(json.dumps(value, separators=(",", ":")).encode()).decode().rstrip("=")[::-1]
-
 def validate_release(directory, meta):
     if json.loads((directory / "version.json").read_text()) != meta:
         raise ValueError("Release manifest does not match")
@@ -177,7 +171,6 @@ def section():
         f'<a href="{href(p)}" class="btn-download" data-rd-platform="{p}" download="{html.escape(name, quote=True)}">{html.escape(label)} — Download</a>'
         for p, (_, name, label) in PLATFORMS.items()
     )
-    cfg = html.escape(config_string(), quote=True)
     return f'''{MARK}
 <div id="rd-downloads" style="display:grid;gap:12px;margin:12px 0">
 {buttons}
@@ -188,20 +181,24 @@ def section():
   <summary>Mac setup — one-time configuration required</summary>
   <p>Not sure which Mac download? Choose Apple menu → About This Mac. If it lists an Apple chip, choose Apple Silicon; if it lists an Intel processor, choose Intel.</p>
   <p>{MAC_SETUP}</p>
-  <label for="rd-config">Server configuration (public)</label>
-  <input id="rd-config" type="text" readonly value="{cfg}" style="width:100%;box-sizing:border-box">
-  <button type="button" id="rd-copy">Copy server configuration</button>
+  <label for="rd-id-server">ID Server</label>
+  <input id="rd-id-server" type="text" readonly value="{html.escape(HOST, quote=True)}" style="width:100%;box-sizing:border-box">
+  <button type="button" data-rd-copy="rd-id-server">Copy ID Server</button>
+  <label for="rd-key" style="display:block;margin-top:12px">Key</label>
+  <input id="rd-key" type="text" readonly value="{html.escape(KEY, quote=True)}" style="width:100%;box-sizing:border-box">
+  <button type="button" data-rd-copy="rd-key">Copy Key</button>
   <p id="rd-copy-result" aria-live="polite"></p>
-  <p>If import is unavailable, enter ID Server: {HOST} and Key: {KEY}. Leave API and Relay blank.</p>
 </details>
 <script>
 (function() {{
-  var field=document.getElementById("rd-config");
-  document.getElementById("rd-copy").addEventListener("click",async function(){{
-    field.select(); field.setSelectionRange(0,field.value.length);
-    var out=document.getElementById("rd-copy-result");
-    try {{await navigator.clipboard.writeText(field.value);out.textContent="Copied. Import this in RustDesk.";}}
-    catch(e){{out.textContent="Configuration selected. Use Copy on your keyboard."}}
+  document.querySelectorAll("[data-rd-copy]").forEach(function(button){{
+    button.addEventListener("click",async function(){{
+      var field=document.getElementById(button.dataset.rdCopy);
+      field.select(); field.setSelectionRange(0,field.value.length);
+      var out=document.getElementById("rd-copy-result");
+      try {{await navigator.clipboard.writeText(field.value);out.textContent="Copied. Paste into the matching field in RustDesk.";}}
+      catch(e){{out.textContent="Value selected. Use Copy on your keyboard."}}
+    }});
   }});
   fetch("/rustdesk-current/version.json",{{cache:"no-store"}}).then(r=>{{if(!r.ok)throw Error();return r.json();}}).then(d=>{{
     document.getElementById("rd-version").textContent="Official RustDesk "+d.version;
@@ -370,18 +367,15 @@ def fix_instructions():
     script = BIN.read_bytes()
     replacement_script = Path(__file__).read_bytes()
     compile(replacement_script, str(BIN), "exec")
-    if script != replacement_script and hashlib.sha256(script).hexdigest() != "5af2e6ad3b7103754cdb59b348a325dd3181fefb6583a02fea0cf5e78c809d90":
+    if script != replacement_script and hashlib.sha256(script).hexdigest() not in (
+        "5af2e6ad3b7103754cdb59b348a325dd3181fefb6583a02fea0cf5e78c809d90",
+        "8a5a6b04e340271a68845809c78f3ec1d6276a17dd43ba0761dbca04a6227a74",
+    ):
         raise ValueError("Installed updater differs from the known original; no changes made")
     original = page.decode()
     if original.count(MARK) != 1 or original.count(END) != 1 or any(href(p) not in original for p in PLATFORMS):
         raise ValueError("Expected managed website section with all four download links")
-    before, rest = original.split(MARK, 1)
-    block, after = rest.split(END, 1)
-    if block.count(MAC_SETUP_OLD) == 1 and MAC_SETUP not in block:
-        block = block.replace(MAC_SETUP_OLD, MAC_SETUP, 1)
-    elif block.count(MAC_SETUP) != 1 or MAC_SETUP_OLD in block:
-        raise ValueError("Unexpected Mac setup wording; no changes made")
-    replacement_page = (before + MARK + block + END + after).encode()
+    replacement_page = page_update(original).encode()
     page_mode = INDEX.stat().st_mode & 0o777
     script_mode = BIN.stat().st_mode & 0o777
     backup = None
@@ -396,7 +390,7 @@ def fix_instructions():
         if replacement_page != page:
             atomic(INDEX, replacement_page, page_mode)
         served = local_get("/").decode()
-        if MAC_SETUP not in served or MAC_SETUP_OLD in served or any(href(p) not in served for p in PLATFORMS):
+        if MAC_SETUP not in served or 'id="rd-config"' in served or "Import server config" in served or any(href(p) not in served for p in PLATFORMS) or any(token not in served for token in ('id="rd-id-server"', 'id="rd-key"', HOST, KEY)):
             raise ValueError("Nginx verification failed: instructions or download links missing")
         if BIN.read_bytes() != replacement_script:
             raise ValueError("Updater verification failed")
@@ -407,7 +401,7 @@ def fix_instructions():
         raise
     if backup:
         print("Backup saved:", backup, flush=True)
-    print("Verified: Mac instructions corrected in live Nginx page and automatic updater.", flush=True)
+    print("Verified: Manual Mac setup verified in live Nginx page and automatic updater.", flush=True)
     print("All four download links preserved. RustDesk services and timer unchanged.", flush=True)
 
 
@@ -466,7 +460,7 @@ def main():
         elif cmd == "update":
             update()
         elif cmd == "publish-guided":
-            # Explicit acceptance of Mac guided import and initial clean-client testing.
+            # Explicit acceptance of Mac guided setup and initial clean-client testing.
             target = Path(json.loads((STATE/"staged.json").read_text())["path"])
             meta = json.loads((target/"version.json").read_text())
             publish(target, meta)
