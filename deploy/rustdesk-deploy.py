@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Shearer Technical official RustDesk download manager.
-Run as root: install (private staging), status, publish-guided, update, rollback.
+Run as root: install (private staging), status, publish-guided, update, rollback, fix-instructions.
 publish-guided is opt-in: Macs require a configuration import after installation.
 No RustDesk server, Nginx, or router configuration is changed.
 """
@@ -39,6 +39,8 @@ PLATFORMS = {
 }
 MARK = "<!-- rustdesk-client-update:start -->"
 END = "<!-- rustdesk-client-update:end -->"
+MAC_SETUP_OLD = "Install the downloaded RustDesk app in Applications and open it. In RustDesk, go to Settings, then Network, unlock the settings, and choose Import Server Config. Copy the configuration below first, then apply it. Approve only the macOS permissions needed for your support session."
+MAC_SETUP = "Install the downloaded RustDesk app in Applications and open it. Click Copy server configuration below. In RustDesk, open Settings, then Network. Click Unlock Network Settings if shown, then click ID/Relay Server. In the upper-right corner of the dialog, click the clipboard (paste) icon (Import server config). Click OK, then return to the RustDesk home screen. Approve only the macOS permissions needed for your support session."
 
 def run(*args, **kw):
     return subprocess.run(args, check=True, **kw)
@@ -185,7 +187,7 @@ def section():
 <details style="margin:12px 0">
   <summary>Mac setup — one-time configuration required</summary>
   <p>Not sure which Mac download? Choose Apple menu → About This Mac. If it lists an Apple chip, choose Apple Silicon; if it lists an Intel processor, choose Intel.</p>
-  <p>Install the downloaded RustDesk app in Applications and open it. In RustDesk, go to Settings, then Network, unlock the settings, and choose Import Server Config. Copy the configuration below first, then apply it. Approve only the macOS permissions needed for your support session.</p>
+  <p>{MAC_SETUP}</p>
   <label for="rd-config">Server configuration (public)</label>
   <input id="rd-config" type="text" readonly value="{cfg}" style="width:100%;box-sizing:border-box">
   <button type="button" id="rd-copy">Copy server configuration</button>
@@ -358,6 +360,57 @@ def rollback():
         CURRENT.unlink()
     print("Rolled back; automatic publishing paused. Timer still stages updates.")
 
+def fix_instructions():
+    """Update only the Mac instructions and installed updater, under the normal lock."""
+    if not current_target() or not INDEX.is_file() or not BIN.is_file():
+        raise ValueError("Expected existing published RustDesk deployment")
+    if INDEX.is_symlink() or BIN.is_symlink():
+        raise ValueError("Unexpected symlink for website or updater")
+    page = INDEX.read_bytes()
+    script = BIN.read_bytes()
+    replacement_script = Path(__file__).read_bytes()
+    compile(replacement_script, str(BIN), "exec")
+    if script != replacement_script and hashlib.sha256(script).hexdigest() != "5af2e6ad3b7103754cdb59b348a325dd3181fefb6583a02fea0cf5e78c809d90":
+        raise ValueError("Installed updater differs from the known original; no changes made")
+    original = page.decode()
+    if original.count(MARK) != 1 or original.count(END) != 1 or any(href(p) not in original for p in PLATFORMS):
+        raise ValueError("Expected managed website section with all four download links")
+    before, rest = original.split(MARK, 1)
+    block, after = rest.split(END, 1)
+    if block.count(MAC_SETUP_OLD) == 1 and MAC_SETUP not in block:
+        block = block.replace(MAC_SETUP_OLD, MAC_SETUP, 1)
+    elif block.count(MAC_SETUP) != 1 or MAC_SETUP_OLD in block:
+        raise ValueError("Unexpected Mac setup wording; no changes made")
+    replacement_page = (before + MARK + block + END + after).encode()
+    page_mode = INDEX.stat().st_mode & 0o777
+    script_mode = BIN.stat().st_mode & 0o777
+    backup = None
+    changed = replacement_page != page or replacement_script != script
+    if changed:
+        backup = Path(tempfile.mkdtemp(prefix="instructions-backup-", dir=STATE / "private"))
+        atomic(backup / "index.html", page, 0o600)
+        atomic(backup / "rustdesk-client-update", script, 0o600)
+    try:
+        if replacement_script != script:
+            atomic(BIN, replacement_script, script_mode)
+        if replacement_page != page:
+            atomic(INDEX, replacement_page, page_mode)
+        served = local_get("/").decode()
+        if MAC_SETUP not in served or MAC_SETUP_OLD in served or any(href(p) not in served for p in PLATFORMS):
+            raise ValueError("Nginx verification failed: instructions or download links missing")
+        if BIN.read_bytes() != replacement_script:
+            raise ValueError("Updater verification failed")
+    except Exception:
+        if changed:
+            atomic(BIN, script, script_mode)
+            atomic(INDEX, page, page_mode)
+        raise
+    if backup:
+        print("Backup saved:", backup, flush=True)
+    print("Verified: Mac instructions corrected in live Nginx page and automatic updater.", flush=True)
+    print("All four download links preserved. RustDesk services and timer unchanged.", flush=True)
+
+
 def install():
     if not INDEX.is_file() or not OLD.is_file():
         raise ValueError("Expected support website/files are missing")
@@ -398,7 +451,7 @@ WantedBy=timers.target
     print("Daily timer enabled; inspect with systemctl list-timers", flush=True)
 
 def main():
-    if len(sys.argv) != 2 or sys.argv[1] not in ("install","update","publish-guided","status","rollback"):
+    if len(sys.argv) != 2 or sys.argv[1] not in ("install","update","publish-guided","status","rollback","fix-instructions"):
         raise SystemExit(__doc__)
     if os.geteuid() != 0:
         raise SystemExit("Run this command with sudo.")
@@ -420,6 +473,8 @@ def main():
             atomic(STATE/"guided-enabled", b"yes\n", 0o600)
             prune()
             print("Automatic publication enabled for future verified stable releases.")
+        elif cmd == "fix-instructions":
+            fix_instructions()
         elif cmd == "rollback":
             rollback()
         else:
