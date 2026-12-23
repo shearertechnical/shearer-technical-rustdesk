@@ -1,0 +1,50 @@
+name: Publish verified RustDesk Mac pilot assets
+on:
+  push:
+    branches: [official-client-deployment]
+    paths: ['.github/workflows/publish-macos-installer-pilots.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-official-macos-installer-pilots
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BUILD_RUN: '51400961539'
+      BUILD_COMMIT: 'f54c238e6d0c74f521c1003c0e24c6f4e542e22c'
+      TAG: 'mac-setup-v1.5.5-pilot1'
+    steps:
+      - name: Wait for both native build and smoke-test jobs
+        run: |
+          set -euo pipefail
+          gh run watch "$BUILD_RUN" --exit-status --interval 30
+          gh run view "$BUILD_RUN" --json headSha,conclusion,jobs > result.json
+          jq -e --arg sha "$BUILD_COMMIT" '
+            .headSha == $sha and .conclusion == "success" and
+            (.jobs | length) == 2 and
+            ([.jobs[].conclusion] | all(. == "success"))
+          ' result.json >/dev/null
+      - name: Verify and publish the two pilot downloads
+        run: |
+          set -euo pipefail
+          mkdir assets
+          for label in Intel Apple-Silicon; do
+            gh run download "$BUILD_RUN" --name "RustDesk-$label-pilot" --dir assets
+            (cd assets && sha256sum -c "RustDesk-$label.pkg.sha256")
+          done
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release already exists; refusing to overwrite pilot assets."
+            exit 1
+          fi
+          gh release create "$TAG" --target "$BUILD_COMMIT" --prerelease --latest=false \
+            --title 'RustDesk 1.5.5 macOS preconfigured installer pilots' \
+            --notes 'Unsigned experimental installers for new installations only. Official application payloads are unmodified; both architecture-specific native install and CLI configuration checks must have passed. Gatekeeper and first-launch GUI connectivity still require testing on actual Macs. Keep the official DMG alternative available. No unattended password is configured.' \
+            assets/RustDesk-Intel.pkg assets/RustDesk-Intel.pkg.sha256 \
+            assets/RustDesk-Apple-Silicon.pkg assets/RustDesk-Apple-Silicon.pkg.sha256
